@@ -555,6 +555,8 @@ code, pre { font-family: var(--font-mono); }
   text-overflow: ellipsis;
 }
 .folder-select:hover { background: var(--cds-layer-hover); }
+#btn-search-body { width: 74px; }
+#btn-search-body:disabled { opacity: .55; cursor: default; }
 .folder-select option {
   background: var(--cds-layer-01);
   color: var(--cds-text-primary);

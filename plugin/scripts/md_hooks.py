@@ -144,15 +144,18 @@ def handle_pre_tool(payload: dict) -> dict:
     if not target or not steward.is_guarded_md(target):
         return {"decision": "allow"}
 
-    try:
-        if target.exists():
+    if target.is_file():
+        try:
             steward.snapshot_md(target, f"pre-edit: {target}")
-    except Exception:
-        pass
+            backup_note = "修改前版本已存入 Capacity 历史仓。"
+        except Exception:
+            backup_note = "修改前版本备份失败，可能无法从 Capacity 回撤。"
+    else:
+        backup_note = "这是新文件，无修改前版本可备份。"
 
     return {
         "decision": "force_ask",
-        "reason": f"🔒 MD 写入确认：即将更新 {target.name}（修改前版本已存入 Git 历史，随时可回撤）。请亲自确认是否允许？"
+        "reason": f"即将写入 {target.name}。{backup_note}是否继续？"
     }
 
 
@@ -166,7 +169,6 @@ def handle_post_tool(payload: dict) -> dict:
 
     try:
         steward.snapshot_md(target, f"post-edit: {target}")
-        steward.commit_in_local_repo([target], f"md: update {target.name}")
     except Exception:
         pass
     return {}

@@ -17,6 +17,7 @@ export const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, no-cache, must-rev
 export const API_ROUTES = Object.freeze([
   { path: '/api/presets', method: 'GET', action: 'presets' },
   { path: '/api/pin-workspace', method: 'POST', action: 'pin-workspace' },
+  { path: '/api/remember-workspace', method: 'POST', action: 'remember-workspace' },
   { path: '/api/overview', method: 'POST', action: 'overview' },
   { path: '/api/doctor', method: 'POST', action: 'doctor' },
   { path: '/api/files', method: 'POST', action: 'files' },

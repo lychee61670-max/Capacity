@@ -73,12 +73,12 @@ def default_sync_source() -> Path:
     return cwd_g
 
 
-def run_git(repo_dir: Path, args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+def run_git(repo_dir: Path, args: list[str], check: bool = True, *, binary: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-c", "core.quotepath=false", "-C", str(repo_dir), *args],
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        text=not binary,
+        encoding=None if binary else "utf-8",
+        errors=None if binary else "replace",
         capture_output=True,
         check=check,
     )
@@ -134,24 +134,26 @@ def is_guarded_md(target_path: Path) -> bool:
     return True
 
 
-def snapshot_md(target_path: Path, reason: str) -> str | None:
+def snapshot_md(target_path: Path, reason: str, *, content: bytes | None = None) -> str | None:
     """Save current bytes of target_path into ~/.gemini/md-history/ if changed."""
     resolved = target_path.expanduser().resolve()
-    if not resolved.exists() or not resolved.is_file():
-        return None
+    if content is None:
+        if not resolved.exists() or not resolved.is_file():
+            return None
+        content = resolved.read_bytes()
     vault = ensure_vault_repo()
     rel = vault_rel_for_path(resolved).as_posix()
     dest = vault / rel
     dest.parent.mkdir(parents=True, exist_ok=True)
-    new_bytes = resolved.read_bytes()
-    if dest.exists() and dest.read_bytes() == new_bytes:
-        return None
-    dest.write_bytes(new_bytes)
-    run_git(vault, ["add", "--", rel])
+    if not dest.exists() or dest.read_bytes() != content:
+        dest.write_bytes(content)
+    run_git(vault, ["-c", "core.autocrlf=false", "add", "--", rel])
     diff_chk = run_git(vault, ["diff", "--cached", "--quiet", "--", rel], check=False)
     if diff_chk.returncode == 0:
         return None
-    run_git(vault, ["commit", "-m", reason, "--", rel])
+    if diff_chk.returncode != 1:
+        diff_chk.check_returncode()
+    run_git(vault, ["-c", "core.autocrlf=false", "commit", "-m", reason, "--", rel])
     head = run_git(vault, ["rev-parse", "--short", "HEAD"], check=False)
     return head.stdout.strip()
 
@@ -166,30 +168,6 @@ def find_local_git_root(target_path: Path) -> Path | None:
         if cur.parent == cur:
             return None
         cur = cur.parent
-
-
-def commit_in_local_repo(paths: list[Path], message: str) -> str | None:
-    if not paths:
-        return None
-    repo_root = find_local_git_root(paths[0])
-    if not repo_root or is_in_icloud(repo_root):
-        return None
-    rels = []
-    for p in paths:
-        rp = p.expanduser().resolve()
-        try:
-            rels.append(rp.relative_to(repo_root).as_posix())
-        except ValueError:
-            continue
-    if not rels:
-        return None
-    run_git(repo_root, ["add", "--", *rels])
-    diff_chk = run_git(repo_root, ["diff", "--cached", "--quiet", "--", *rels], check=False)
-    if diff_chk.returncode == 0:
-        return None
-    run_git(repo_root, ["commit", "-m", message, "--", *rels])
-    head = run_git(repo_root, ["rev-parse", "--short", "HEAD"], check=False)
-    return head.stdout.strip()
 
 
 def infer_course_type(name: str, explicit: str | None = None) -> str:
@@ -384,19 +362,13 @@ def cmd_new_course(args):
 
     ctype = infer_course_type(args.course_name, args.type)
     gemini = course_dir / "GEMINI.md"
-    created = []
     if gemini.exists():
         print(f"SKIP (already exists): {gemini}")
     else:
         gemini.write_text(course_template(args.course_name, ctype), encoding="utf-8")
-        created.append(gemini)
         print(f"CREATED: {gemini}")
         snapshot_md(gemini, f"new-course: {gemini}")
 
-    if created:
-        commit_hash = commit_in_local_repo(created, f"chore: new course {args.course_name}")
-        if commit_hash:
-            print(f"GIT COMMIT (local): {commit_hash}")
     print(f"Course ready at: {course_dir}")
 
 
@@ -415,7 +387,6 @@ def cmd_new_hw(args):
     ctype = infer_course_type(course_dir.name, args.type)
     templates = hw_templates(args.hw_name, args.title or args.hw_name, ctype, mode=mode)
 
-    created = []
     for rel_name, content in templates.items():
         fpath = hw_dir / rel_name
         fpath.parent.mkdir(parents=True, exist_ok=True)
@@ -423,14 +394,9 @@ def cmd_new_hw(args):
             print(f"SKIP (already exists): {fpath}")
         else:
             fpath.write_text(content, encoding="utf-8")
-            created.append(fpath)
             print(f"CREATED: {fpath}")
             snapshot_md(fpath, f"new-hw: {fpath}")
 
-    if created:
-        commit_hash = commit_in_local_repo(created, f"chore: new homework {course_dir.name}/{args.hw_name}")
-        if commit_hash:
-            print(f"GIT COMMIT (local): {commit_hash}")
     print(f"Homework ready at: {hw_dir} (mode={mode})")
 
 
@@ -655,7 +621,7 @@ def cmd_history(args):
         print(f"暂无 {target} 的 Git 版本记录。")
 
 
-def locate_revision(target: Path, ref: str) -> tuple[Path, str, str] | None:
+def locate_revision(target: Path, ref: str) -> tuple[Path, str, bytes] | None:
     resolved = target.expanduser().resolve()
     local_root, vault_root = resolve_history_sources(resolved)
     candidates: list[tuple[Path, str]] = []
@@ -668,15 +634,15 @@ def locate_revision(target: Path, ref: str) -> tuple[Path, str, str] | None:
         candidates.append((vault_root, vault_rel_for_path(resolved).as_posix()))
 
     for repo, rel in candidates:
-        res = run_git(repo, ["show", f"{ref}:{rel}"], check=False)
+        res = run_git(repo, ["show", f"{ref}:{rel}"], check=False, binary=True)
         if res.returncode == 0:
             return repo, rel, res.stdout
     return None
 
 
-def pick_default_rollback_ref(target: Path) -> tuple[Path, str, str, str] | None:
+def pick_default_rollback_ref(target: Path) -> tuple[Path, str, str, bytes] | None:
     resolved = target.expanduser().resolve()
-    cur_text = resolved.read_text(encoding="utf-8") if resolved.exists() else ""
+    current = resolved.read_bytes() if resolved.exists() else None
     local_root, vault_root = resolve_history_sources(resolved)
     candidates: list[tuple[Path, str]] = []
     if local_root:
@@ -690,8 +656,8 @@ def pick_default_rollback_ref(target: Path) -> tuple[Path, str, str, str] | None
     for repo, rel in candidates:
         log_res = run_git(repo, ["log", "-n10", "--pretty=format:%h", "--", rel], check=False)
         for h in [x.strip() for x in log_res.stdout.splitlines() if x.strip()]:
-            show_res = run_git(repo, ["show", f"{h}:{rel}"], check=False)
-            if show_res.returncode == 0 and show_res.stdout != cur_text:
+            show_res = run_git(repo, ["show", f"{h}:{rel}"], check=False, binary=True)
+            if show_res.returncode == 0 and show_res.stdout != current:
                 return repo, rel, h, show_res.stdout
     return None
 
@@ -702,7 +668,8 @@ def cmd_diff(args):
     if not found:
         print(f"ERROR: 找不到提交 {args.commit} 对应的 {target} 记录。", file=sys.stderr)
         sys.exit(1)
-    _, _, old_text = found
+    _, _, old_bytes = found
+    old_text = old_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
     cur_text = target.read_text(encoding="utf-8") if target.exists() else ""
     diff = difflib.unified_diff(
         old_text.splitlines(keepends=True),
@@ -721,16 +688,17 @@ def cmd_rollback(args):
         if not found:
             print(f"ERROR: 找不到版本 {args.to} 对应的 {target}。", file=sys.stderr)
             sys.exit(1)
-        repo, rel, target_text = found
+        repo, _, target_bytes = found
         chosen_ref = args.to
     else:
         picked = pick_default_rollback_ref(target)
         if not picked:
             print(f"ERROR: 没有找到与当前内容不同的上一历史版本：{target}", file=sys.stderr)
             sys.exit(1)
-        repo, rel, chosen_ref, target_text = picked
+        repo, _, chosen_ref, target_bytes = picked
 
-    cur_text = target.read_text(encoding="utf-8") if target.exists() else ""
+    cur_text = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+    target_text = target_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
     diff = difflib.unified_diff(
         cur_text.splitlines(keepends=True),
         target_text.splitlines(keepends=True),
@@ -747,10 +715,9 @@ def cmd_rollback(args):
     if target.exists():
         snapshot_md(target, f"pre-rollback: {target} (before -> {chosen_ref})")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(target_text, encoding="utf-8")
+    target.write_bytes(target_bytes)
     v_hash = snapshot_md(target, f"rollback: {target} -> {chosen_ref}")
-    l_hash = commit_in_local_repo([target], f"rollback: {rel} -> {chosen_ref}")
-    print(f"ROLLED BACK: {target} -> {chosen_ref} (vault={v_hash or 'same'}, local={l_hash or 'n/a'})")
+    print(f"ROLLED BACK: {target} -> {chosen_ref} (vault={v_hash or 'same'})")
 
 
 def build_parser():

@@ -8,7 +8,6 @@
   'use strict';
 
   const STORAGE_THEME = 'capacity_theme_mode_v1'; // 'auto' | 'dark' | 'light'
-  const STORAGE_ROOT = 'capacity_panel_root_v1';
 
   const THEME_PRESETS = {
     dark: {
@@ -65,6 +64,8 @@
 
     // Workspace & Home
     presets: [],
+    hostRoots: [],
+    manualRoot: '',
     currentRoot: '',
     overview: null,
     allFilesBase: [],
@@ -73,12 +74,15 @@
     filterFolder: '__all__',
     collapsedGroups: {},
     searchQuery: '',
+    bodySearch: '',
+    searchingBody: false,
 
     // Editor
     editorFile: null,
     editorDraft: '',
     editorDirty: false,
     editorMode: 'edit', // 'edit' | 'preview'
+    editorNotice: '',
 
     // 3-Step New Wizard
     wizStep: 1, // 1 | 2 | 3
@@ -115,7 +119,10 @@
     batonText: '',
   };
 
-  let searchTimer = null;
+  let workspaceRequest = 0;
+  let hostWorkspaceObserved = false;
+  let searchRequest = 0;
+  let rollbackRequest = 0;
   let toastTimer = null;
 
   /* -----------------------------------------------------------------------
@@ -465,50 +472,121 @@
     return STATE.templatesMeta;
   }
 
-  async function refreshFiles(query = STATE.searchQuery) {
-    if (!STATE.currentRoot) return;
-    const q = (query || '').trim();
-    const res = await apiCall('/api/files', 'POST', {
-      root: STATE.currentRoot,
-      query: q,
-      role: 'all',
+  function workspacePaths(value) {
+    const uris = Array.isArray(value) ? value : [value];
+    const paths = uris.map((uri) => {
+      if (typeof uri !== 'string' || !uri) return '';
+      if (!uri.startsWith('file:')) {
+        return /^(?:[A-Za-z]:[\\/]|\\\\|\/)/.test(uri) ? uri : '';
+      }
+      try {
+        const url = new URL(uri);
+        const pathname = decodeURIComponent(url.pathname);
+        if (url.hostname) return `\\\\${url.hostname}${pathname.replace(/\//g, '\\')}`;
+        if (/^\/[A-Za-z]:\//.test(pathname)) return pathname.slice(1).replace(/\//g, '\\');
+        return pathname;
+      } catch {
+        return '';
+      }
     });
-    STATE.filesList = res.items || [];
-    if (!q) {
-      STATE.allFilesBase = STATE.filesList;
+    return [...new Set(paths.filter(Boolean))];
+  }
+
+  function resetBodySearch() {
+    searchRequest += 1;
+    STATE.bodySearch = '';
+    STATE.searchingBody = false;
+    STATE.filesList = STATE.allFilesBase;
+  }
+
+  async function searchBody() {
+    const query = STATE.searchQuery.trim();
+    const root = STATE.currentRoot;
+    if (!query || !root || STATE.searchingBody) return;
+    const request = ++searchRequest;
+    STATE.searchingBody = true;
+    renderHomeListDom();
+    try {
+      const result = await apiCall('/api/files', 'POST', { root, query, role: 'all' });
+      if (request !== searchRequest) return;
+      STATE.filesList = result.items || [];
+      STATE.bodySearch = query;
+    } catch (error) {
+      if (request === searchRequest) showToast(error.message);
+    } finally {
+      if (request === searchRequest) {
+        STATE.searchingBody = false;
+        renderHomeListDom();
+      }
     }
   }
 
-  async function loadWorkspace(rootPath) {
+  async function loadWorkspace(rootPath, { remember = false } = {}) {
     if (!rootPath) return;
-    const changed = STATE.currentRoot !== rootPath;
-    STATE.currentRoot = rootPath;
+    const request = ++workspaceRequest;
+    const [ov, files] = await Promise.all([
+      apiCall('/api/overview', 'POST', { root: rootPath }),
+      apiCall('/api/files', 'POST', { root: rootPath, query: '', role: 'all' }),
+    ]);
+    if (request !== workspaceRequest) return;
+    const resolved = files.root || rootPath;
+    const changed = STATE.currentRoot !== resolved;
+    STATE.currentRoot = resolved;
+    if (remember) {
+      STATE.manualRoot = resolved;
+    }
     if (changed) {
       STATE.filterCat = 'core';
       STATE.filterFolder = '__all__';
       STATE.searchQuery = '';
       STATE.collapsedGroups = {};
     }
-    try { localStorage.setItem(STORAGE_ROOT, rootPath); } catch {}
-    const [ov, files] = await Promise.all([
-      apiCall('/api/overview', 'POST', { root: rootPath }),
-      apiCall('/api/files', 'POST', { root: rootPath, query: '', role: 'all' }),
-    ]);
     STATE.overview = ov;
     STATE.allFilesBase = files.items || [];
-    STATE.filesList = STATE.allFilesBase;
-    if (STATE.searchQuery.trim()) {
-      await refreshFiles(STATE.searchQuery);
-    }
-    STATE.chainTargetDir = rootPath;
+    resetBodySearch();
+    STATE.chainTargetDir = resolved;
     STATE.doctor = null;
-    render();
+    if (STATE.view === 'home') render();
+    if (remember) {
+      try {
+        await apiCall('/api/remember-workspace', 'POST', { path: resolved });
+      } catch {
+        showToast('目录已切换，但未能保存为上次使用的目录。');
+        return false;
+      }
+    }
+  }
+
+  async function followWorkspace(uris) {
+    const roots = workspacePaths(uris);
+    if (hostWorkspaceObserved && roots.length === STATE.hostRoots.length &&
+        roots.every((root, index) => root === STATE.hostRoots[index])) return;
+    hostWorkspaceObserved = true;
+    STATE.hostRoots = roots;
+    const root = roots.includes(STATE.currentRoot) ? STATE.currentRoot : (roots[0] || STATE.manualRoot);
+    if (root && root === STATE.currentRoot) {
+      workspaceRequest += 1;
+      if (STATE.view === 'home') renderTopBar();
+      return;
+    }
+    if (root) {
+      await loadWorkspace(root);
+      return;
+    }
+    workspaceRequest += 1;
+    STATE.currentRoot = '';
+    STATE.overview = null;
+    STATE.allFilesBase = [];
+    STATE.searchQuery = '';
+    resetBodySearch();
+    if (STATE.view === 'home') render();
   }
 
   function renderDock() {
     const dock = document.getElementById('bottom-dock');
     if (dock) {
       dock.classList.toggle('hidden', STATE.view !== 'home');
+      document.getElementById('btn-dock-new').disabled = !STATE.currentRoot;
     }
   }
 
@@ -558,7 +636,13 @@
     if (!sel) return;
     const opts = [];
     const seen = new Set();
+    if (!STATE.currentRoot) opts.push('<option value="" disabled selected>选择工作目录</option>');
+    for (const path of STATE.hostRoots) {
+      seen.add(path);
+      opts.push(`<option value="${escapeHtml(path)}" ${path === STATE.currentRoot ? 'selected' : ''}>项目 / ${escapeHtml(baseName(path) || path)}</option>`);
+    }
     for (const p of STATE.presets) {
+      if (seen.has(p.path)) continue;
       seen.add(p.path);
       opts.push(`<option value="${escapeHtml(p.path)}" ${p.path === STATE.currentRoot ? 'selected' : ''}>${escapeHtml(p.label)}</option>`);
     }
@@ -577,17 +661,17 @@
       header.innerHTML = `
         <div class="top-row">
           <div class="ws-select-wrap">
-            <select id="ws-select" class="input-select ws-select" aria-label="选择工作目录"></select>
+            <select id="ws-select" class="input-select ws-select" aria-label="选择工作目录" title="${escapeHtml(STATE.currentRoot)}"></select>
           </div>
+          <button id="btn-custom-ws" class="btn-ghost btn-xs" type="button" aria-expanded="${STATE.customWsOpen}">目录…</button>
           <div class="more-wrap">
             <button id="btn-more" class="icon-btn" type="button" title="更多工具与设置" aria-expanded="${STATE.moreMenuOpen}">⋯</button>
             <div id="more-menu" class="more-menu ${STATE.moreMenuOpen ? '' : 'hidden'}">
-              <button class="more-item" data-menu="refresh" type="button"><span>刷新当前目录</span></button>
-              <button class="more-item" data-menu="custom-ws" type="button"><span>切换 / 固定其他目录</span></button>
+              <button class="more-item" data-menu="refresh" type="button" ${STATE.currentRoot ? '' : 'disabled'}><span>刷新当前目录</span></button>
               <div class="more-sep"></div>
-              <button class="more-item" data-menu="doctor" type="button"><span>规则健康检查</span></button>
-              <button class="more-item" data-menu="chain" type="button"><span>查看规则加载顺序</span></button>
-              <button class="more-item" data-menu="sync" type="button"><span>同步规则到全局</span></button>
+              <button class="more-item" data-menu="doctor" type="button" ${STATE.currentRoot ? '' : 'disabled'}><span>规则健康检查</span></button>
+              <button class="more-item" data-menu="chain" type="button" ${STATE.currentRoot ? '' : 'disabled'}><span>查看规则加载顺序</span></button>
+              <button class="more-item" data-menu="sync" type="button" ${STATE.currentRoot ? '' : 'disabled'}><span>同步规则到全局</span></button>
               <div class="more-sep"></div>
               <button class="more-item" data-menu="theme" type="button">
                 <span>外观主题</span>
@@ -607,9 +691,19 @@
       populateWsSelect(sel);
       if (sel) {
         sel.addEventListener('change', () => {
-          loadWorkspace(sel.value).catch((e) => showToast(e.message));
+          loadWorkspace(sel.value, { remember: !STATE.hostRoots.includes(sel.value) }).catch((e) => {
+            populateWsSelect(sel);
+            showToast(e.message);
+          });
         });
       }
+
+      document.getElementById('btn-custom-ws').addEventListener('click', () => {
+        STATE.customWsOpen = !STATE.customWsOpen;
+        STATE.moreMenuOpen = false;
+        renderTopBar();
+        document.getElementById(STATE.customWsOpen ? 'custom-ws-input' : 'btn-custom-ws').focus();
+      });
 
       const moreBtn = document.getElementById('btn-more');
       if (moreBtn) {
@@ -626,9 +720,6 @@
           STATE.moreMenuOpen = false;
           if (act === 'refresh') {
             loadWorkspace(STATE.currentRoot).then(() => showToast('已刷新')).catch((e) => showToast(e.message));
-          } else if (act === 'custom-ws') {
-            STATE.customWsOpen = !STATE.customWsOpen;
-            renderTopBar();
           } else if (act === 'doctor') {
             openTools('doctor');
           } else if (act === 'chain') {
@@ -645,11 +736,20 @@
       const pinWs = document.getElementById('btn-pin-custom-ws');
       const customInp = document.getElementById('custom-ws-input');
       if (applyWs && customInp) {
-        applyWs.addEventListener('click', () => {
+        applyWs.addEventListener('click', async () => {
           const p = customInp.value.trim();
           if (!p) return showToast('请输入目录路径');
-          STATE.customWsOpen = false;
-          loadWorkspace(p).then(() => showToast('已切换工作目录')).catch((e) => showToast(e.message));
+          try {
+            const remembered = await loadWorkspace(p, { remember: true });
+            STATE.customWsOpen = false;
+            renderTopBar();
+            if (remembered !== false) showToast('已切换工作目录');
+          } catch (error) {
+            showToast(error.message);
+          }
+        });
+        customInp.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') applyWs.click();
         });
       }
       if (pinWs && customInp) {
@@ -661,7 +761,7 @@
             const pRes = await apiCall('/api/presets', 'GET');
             STATE.presets = pRes.presets || [];
             STATE.customWsOpen = false;
-            await loadWorkspace(res.path);
+            await loadWorkspace(res.path, { remember: true });
             showToast(`已固定目录：${res.label}`);
           } catch (e) {
             showToast(e.message);
@@ -866,7 +966,7 @@
       .join('');
 
     wrap.querySelectorAll('[data-cat]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', () => {
         const picked = btn.getAttribute('data-cat');
         STATE.filterCat = picked;
         if (STATE.searchQuery.trim()) {
@@ -875,7 +975,7 @@
           if (inp) inp.value = '';
           const clr = document.getElementById('btn-clear-search');
           if (clr) clr.classList.add('hidden');
-          await refreshFiles('');
+          resetBodySearch();
         }
         renderFilterChipsDom();
         renderHomeListDom();
@@ -889,7 +989,17 @@
 
     const q = STATE.searchQuery.trim();
     const effectiveCat = q ? 'all' : STATE.filterCat;
-    const source = q ? STATE.filesList : (STATE.allFilesBase.length ? STATE.allFilesBase : STATE.filesList);
+    const bodySearched = q && STATE.bodySearch === q;
+    const queryLower = q.toLowerCase();
+    const source = bodySearched ? STATE.filesList : STATE.allFilesBase.filter((item) =>
+      !q || [item.name, item.displayName, item.relPath].some((part) => String(part || '').toLowerCase().includes(queryLower))
+    );
+
+    const bodyBtn = document.getElementById('btn-search-body');
+    if (bodyBtn) {
+      bodyBtn.disabled = !q || STATE.searchingBody;
+      bodyBtn.textContent = STATE.searchingBody ? '搜索中…' : '搜正文';
+    }
 
     const matched = source.filter(
       (item) => matchesFolder(item, STATE.filterFolder) && matchesCategory(item, effectiveCat)
@@ -900,7 +1010,9 @@
     if (!projectItems.length && !globalItem) {
       const totalProjectCount = (STATE.allFilesBase || []).filter((x) => x.role !== 'global').length;
       if (q) {
-        rootEl.innerHTML = `<div class="banner">未找到匹配「${escapeHtml(q)}」的 Markdown 文件。</div>`;
+        const hint = STATE.searchingBody ? '正在搜索正文…' :
+          (bodySearched ? '未找到匹配的 Markdown 文件。' : '文件名和路径没有匹配，按 Enter 或点击「搜正文」。');
+        rootEl.innerHTML = `<div class="banner">${hint}</div>`;
         return;
       }
       if (STATE.filterCat === 'core' && totalProjectCount > 0) {
@@ -1000,7 +1112,7 @@
   function renderHomeView() {
     const main = document.getElementById('main-content');
     if (!STATE.overview) {
-      main.innerHTML = '<div class="section-card">正在读取当前项目…</div>';
+      main.innerHTML = '<div class="section-card">打开 Antigravity 项目，或点击上方「目录…」选择工作文件夹。</div>';
       return;
     }
 
@@ -1061,9 +1173,10 @@
         <div class="filter-search-row">
           <div class="search-input-wrap">
             ${SEARCH_ICON}
-            <input id="home-search-input" class="search-input" type="text" value="${escapeHtml(STATE.searchQuery)}" placeholder="搜中文名、原文件名或正文…" />
+            <input id="home-search-input" class="search-input" type="text" value="${escapeHtml(STATE.searchQuery)}" placeholder="搜文件名或路径…" aria-label="搜索 Markdown 文件" />
             <button id="btn-clear-search" class="search-clear ${STATE.searchQuery ? '' : 'hidden'}" type="button" aria-label="清空搜索">✕</button>
           </div>
+          <button id="btn-search-body" class="folder-select" type="button">搜正文</button>
           ${folderSelectHtml}
         </div>
       </section>
@@ -1096,29 +1209,26 @@
 
     const searchInput = document.getElementById('home-search-input');
     const clearBtn = document.getElementById('btn-clear-search');
+    document.getElementById('btn-search-body').addEventListener('click', searchBody);
     if (searchInput) {
       searchInput.addEventListener('input', () => {
         STATE.searchQuery = searchInput.value;
         if (clearBtn) clearBtn.classList.toggle('hidden', !STATE.searchQuery.trim());
-        if (searchTimer) clearTimeout(searchTimer);
-        searchTimer = setTimeout(async () => {
-          try {
-            await refreshFiles(STATE.searchQuery);
-            renderFilterChipsDom();
-            renderHomeListDom();
-          } catch (e) {
-            showToast(e.message);
-          }
-        }, 180);
+        resetBodySearch();
+        renderFilterChipsDom();
+        renderHomeListDom();
+      });
+      searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.isComposing) searchBody();
       });
     }
 
     if (clearBtn) {
-      clearBtn.addEventListener('click', async () => {
+      clearBtn.addEventListener('click', () => {
         STATE.searchQuery = '';
         if (searchInput) searchInput.value = '';
         clearBtn.classList.add('hidden');
-        await refreshFiles('');
+        resetBodySearch();
         renderFilterChipsDom();
         renderHomeListDom();
       });
@@ -1154,6 +1264,7 @@
       STATE.editorDraft = data.content;
       STATE.editorDirty = false;
       STATE.editorMode = 'edit';
+      STATE.editorNotice = '';
       STATE.view = 'editor';
       render();
     } catch (e) {
@@ -1166,6 +1277,7 @@
     const meterEl = document.getElementById('editor-meter');
     const saveBtn = document.getElementById('btn-editor-save');
     const titleEl = document.querySelector('#top-bar .subview-title');
+    const noticeEl = document.getElementById('editor-notice');
 
     const txt = STATE.editorDraft || '';
     const nbytes = new Blob([txt]).size;
@@ -1187,19 +1299,27 @@
     if (titleEl && STATE.editorFile) {
       titleEl.textContent = `${STATE.editorFile.name}${STATE.editorDirty ? ' *' : ''}`;
     }
+    if (noticeEl) {
+      noticeEl.textContent = STATE.editorNotice;
+      noticeEl.classList.toggle('hidden', !STATE.editorNotice);
+    }
   }
 
   async function triggerEditorSave() {
     const f = STATE.editorFile;
     if (!f) return;
+    const draft = STATE.editorDraft;
+    const payload = { filePath: f.path, revision: f.revision, content: draft };
+    const showError = (error) => {
+      STATE.editorNotice = `${error.message} 草稿仍在编辑区，可以先复制。`;
+      updateEditorStatsDom();
+    };
     try {
-      const pre = await apiCall('/api/save', 'POST', {
-        filePath: f.path,
-        content: STATE.editorDraft,
-        apply: false,
-      });
+      const pre = await apiCall('/api/save', 'POST', { ...payload, apply: false });
+      if (STATE.editorFile !== f || STATE.editorDraft !== draft) return;
       if (pre.identical) {
         STATE.editorDirty = false;
+        STATE.editorNotice = '';
         updateEditorStatsDom();
         showToast('内容未改动，无需保存');
         return;
@@ -1219,20 +1339,24 @@
         confirmLabel: '确认保存',
         danger: false,
         onOk: async () => {
-          await apiCall('/api/save', 'POST', {
-            filePath: f.path,
-            content: STATE.editorDraft,
-            apply: true,
-          });
-          STATE.editorFile.content = STATE.editorDraft;
-          STATE.editorDirty = false;
+          let saved;
+          try {
+            saved = await apiCall('/api/save', 'POST', { ...payload, apply: true });
+          } catch (error) {
+            showError(error);
+            return;
+          }
+          f.content = draft;
+          f.revision = saved.revision;
+          STATE.editorDirty = STATE.editorDraft !== draft;
+          STATE.editorNotice = saved.warning || '';
           updateEditorStatsDom();
-          showToast(`已保存并自动备份：${f.name}`);
+          showToast(saved.warning || `已保存：${f.name}`);
           loadWorkspace(STATE.currentRoot).catch(() => {});
         },
       });
     } catch (e) {
-      showToast(e.message);
+      showError(e);
     }
   }
 
@@ -1261,6 +1385,7 @@
             <button id="btn-ed-reveal" class="btn-ghost btn-xs" type="button">在文件夹中显示</button>
           </div>
         </div>
+        <div id="editor-notice" class="banner warn hidden" role="status"></div>
         ${STATE.editorMode === 'edit'
           ? `<textarea id="editor-textarea" class="md-textarea" spellcheck="false"></textarea>`
           : `<div id="editor-preview" class="md-preview">${renderMarkdownHtml(STATE.editorDraft)}</div>`}
@@ -1710,6 +1835,7 @@
   }
 
   async function loadFileCommits(filePath) {
+    const request = ++rollbackRequest;
     STATE.tmSelectedPath = filePath;
     STATE.tmCommits = [];
     STATE.tmSelectedCommit = '';
@@ -1719,6 +1845,7 @@
     if (!filePath) return;
     try {
       const res = await apiCall('/api/history', 'POST', { filePath, limit: 25 });
+      if (request !== rollbackRequest) return;
       STATE.tmCommits = res.commits || [];
       if (STATE.tmCommits.length > 0) {
         let chosen = STATE.tmCommits[0].hash;
@@ -1727,22 +1854,28 @@
           chosen = STATE.tmCommits[1].hash;
           diff = await apiCall('/api/diff', 'POST', { filePath, commit: chosen });
         }
+        if (request !== rollbackRequest) return;
         STATE.tmSelectedCommit = chosen;
         STATE.tmDiff = diff;
       }
       renderRollbackView();
     } catch (e) {
-      showToast(e.message);
+      if (request === rollbackRequest) showToast(e.message);
     }
   }
 
   async function loadCommitDiff(filePath, commit) {
+    const request = ++rollbackRequest;
     STATE.tmSelectedCommit = commit;
+    STATE.tmDiff = null;
+    renderRollbackView();
     try {
-      STATE.tmDiff = await apiCall('/api/diff', 'POST', { filePath, commit });
+      const diff = await apiCall('/api/diff', 'POST', { filePath, commit });
+      if (request !== rollbackRequest) return;
+      STATE.tmDiff = diff;
       renderRollbackView();
     } catch (e) {
-      showToast(e.message);
+      if (request === rollbackRequest) showToast(e.message);
     }
   }
 
@@ -1804,7 +1937,7 @@
               ${STATE.tmDiff.identical ? '与当前一致' : '回撤到此版本'}
             </button>
           </div>
-          ${renderDiffHtml(STATE.tmDiff.lines, STATE.tmDiff.addedCount, STATE.tmDiff.removedCount)}
+           ${STATE.tmDiff.formatOnly ? '<div class="banner">显示文本一致，回撤将恢复这个版本的原始字节。</div>' : renderDiffHtml(STATE.tmDiff.lines, STATE.tmDiff.addedCount, STATE.tmDiff.removedCount)}
         </div>
       `
       : '';
@@ -1872,18 +2005,19 @@
         const diffData = STATE.tmDiff;
         openConfirmModal({
           title: `回撤到版本 ${diffData.commit}`,
-          sub: `${shortPath(STATE.tmSelectedPath)}（回撤前会自动备份当前版本）`,
-          bodyHtml: renderDiffHtml(diffData.lines, diffData.addedCount, diffData.removedCount),
+          sub: `${shortPath(diffData.path)}（回撤前会自动备份当前版本）`,
+          bodyHtml: diffData.formatOnly ? '<div class="banner">显示文本一致，回撤将恢复这个版本的原始字节。</div>' : renderDiffHtml(diffData.lines, diffData.addedCount, diffData.removedCount),
           confirmLabel: '确认回撤',
           danger: true,
           onOk: async () => {
-            await apiCall('/api/rollback', 'POST', {
-              filePath: STATE.tmSelectedPath,
+            const result = await apiCall('/api/rollback', 'POST', {
+              filePath: diffData.path,
               commit: diffData.commit,
+              revision: diffData.revision,
               apply: true,
             });
-            showToast(`已回撤到版本 ${diffData.commit}`);
-            await loadFileCommits(STATE.tmSelectedPath);
+            showToast(result.warning || `已回撤到版本 ${diffData.commit}`);
+            await loadFileCommits(diffData.path);
             loadWorkspace(STATE.currentRoot).catch(() => {});
           },
         });
@@ -2148,29 +2282,25 @@
     wireStaticEvents();
     render();
 
-    if (window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
-      window.sidecar.onWorkspaceChange((wsPath) => {
-        if (wsPath && wsPath !== STATE.currentRoot) {
-          loadWorkspace(wsPath).catch(() => {});
-        }
-      });
-    }
-
     try {
       const res = await apiCall('/api/presets', 'GET');
       STATE.presets = res.presets || [];
-      let savedRoot = '';
-      try { savedRoot = localStorage.getItem(STORAGE_ROOT) || ''; } catch {}
-      const validSaved = STATE.presets.find((p) => p.path === savedRoot);
-      const initialRoot = validSaved ? validSaved.path : (STATE.presets[0] ? STATE.presets[0].path : savedRoot);
-      if (initialRoot) {
-        await loadWorkspace(initialRoot);
-      } else {
-        render();
-      }
+      STATE.manualRoot = res.manualRoot || '';
+      try {
+        const legacyRoot = localStorage.getItem('capacity_panel_root_v1');
+        const savedPreset = STATE.presets.find((preset) => preset.pinned && preset.path === legacyRoot);
+        STATE.manualRoot ||= savedPreset?.path || '';
+      } catch {}
     } catch (e) {
-      const main = document.getElementById('main-content');
-      if (main) main.innerHTML = `<div class="banner err">初始化失败：${escapeHtml(e.message)}</div>`;
+      showToast(e.message);
+    }
+
+    if (typeof window.sidecar?.onWorkspaceChange === 'function') {
+      window.sidecar.onWorkspaceChange((uris) => {
+        followWorkspace(uris).catch((error) => showToast(error.message));
+      });
+    } else {
+      await followWorkspace([]).catch((error) => showToast(error.message));
     }
   }
 

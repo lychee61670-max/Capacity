@@ -9,13 +9,16 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -24,6 +27,7 @@ import templates as tpl_lib  # noqa: E402
 
 ANTIGRAVITY_ROOT = Path.home() / "Documents" / "Antigravity"
 PINNED_WS_FILE = steward.MD_HISTORY_VAULT / "panel_workspaces.json"
+LAST_WS_FILE = steward.MD_HISTORY_VAULT / "panel_last_workspace.json"
 MAX_PREVIEW_BYTES = 120_000
 
 
@@ -165,9 +169,34 @@ def action_presets(_payload: dict) -> dict:
 
     return {
         "presets": presets,
+        "manualRoot": load_manual_workspace(),
         "globalGeminiPath": str(steward.GLOBAL_GEMINI_MD),
         "vaultDir": str(steward.MD_HISTORY_VAULT),
     }
+
+
+def load_manual_workspace() -> str:
+    try:
+        path = json.loads(LAST_WS_FILE.read_text(encoding="utf-8"))
+        return str(require_dir_path(path, "工作目录")) if path else ""
+    except (ApiError, OSError, ValueError):
+        return ""
+
+
+def action_remember_workspace(payload: dict) -> dict:
+    path = str(require_dir_path(payload.get("path"), "工作目录"))
+    LAST_WS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=LAST_WS_FILE.parent,
+                                         prefix=".workspace-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(path, stream, ensure_ascii=False)
+        os.replace(temporary, LAST_WS_FILE)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return {"path": path}
 
 
 def action_pin_workspace(payload: dict) -> dict:
@@ -491,7 +520,7 @@ def action_doctor(payload: dict) -> dict:
                 else (
                     f"正常：iCloud 目录未建 .git，由本地历史仓库独立备份（共 {metrics['vaultCommitCount']} 条记录）。"
                     if metrics["inIcloud"]
-                    else f"正常：本地仓库与全局历史仓库守护中（共 {metrics['vaultCommitCount']} 条记录）。"
+                    else f"Capacity 历史仓共有 {metrics['vaultCommitCount']} 条记录。"
                 )
             ),
         },
@@ -546,9 +575,14 @@ def action_files(payload: dict) -> dict:
     for fpath, rel, role in candidates:
         if role_filter != "all" and role != role_filter:
             continue
-        raw = fpath.read_bytes()
-        nbytes = len(raw)
-        txt = raw[:MAX_PREVIEW_BYTES].decode("utf-8", errors="replace")
+        try:
+            with fpath.open("rb") as stream:
+                st = os.fstat(stream.fileno())
+                raw = stream.read() if query else stream.read(MAX_PREVIEW_BYTES)
+        except OSError:
+            continue
+        nbytes = st.st_size
+        txt = raw.decode("utf-8-sig", errors="replace")
         nlines = len(txt.splitlines())
         snippet = ""
         display_name = build_display_name(fpath, role, txt)
@@ -561,7 +595,6 @@ def action_files(payload: dict) -> dict:
             snippet = make_search_snippet(txt, query)
             if not in_name and not snippet:
                 continue
-        st = fpath.stat()
         if role == "global":
             group = "__global__"
         else:
@@ -603,20 +636,90 @@ def action_files(payload: dict) -> dict:
     }
 
 
+def read_document_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def text_revision(raw: bytes | None) -> str:
+    return hashlib.sha256(raw).hexdigest() if raw is not None else "missing"
+
+
+def document_text(raw: bytes | None, *, strict: bool = False) -> str:
+    try:
+        text = (raw or b"").decode("utf-8-sig", errors="strict" if strict else "replace")
+    except UnicodeDecodeError as exc:
+        raise ApiError("此文件不是有效的 UTF-8，请在原编辑器打开。", 422) from exc
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def encode_document(text: str, original: bytes | None) -> bytes:
+    raw = original or b""
+    crlf = raw.count(b"\r\n")
+    lf = raw.count(b"\n") - crlf
+    cr = raw.count(b"\r") - crlf
+    newline = max(((lf, "\n"), (crlf, "\r\n"), (cr, "\r")), key=lambda item: item[0])[1]
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+    return normalized.replace("\n", newline).encode(encoding)
+
+
+def require_revision(expected: object, current: bytes | None) -> None:
+    if not isinstance(expected, str) or not expected:
+        raise ApiError("缺少文件版本。请重新读取文件并确认差异。", 400)
+    if expected != text_revision(current):
+        raise ApiError("磁盘上的文件已改变。请重新打开或刷新差异，再合并并确认修改。", 409)
+
+
+def replace_document(target: Path, current: bytes | None, content: bytes,
+                     before_reason: str, after_reason: str) -> dict:
+    if current == content:
+        return {"applied": False, "revision": text_revision(current), "vaultHash": None}
+    if current is not None:
+        try:
+            steward.snapshot_md(target, before_reason, content=current)
+        except Exception as exc:
+            raise ApiError("写入前备份失败，文件未改动。请检查 Capacity 历史仓。", 503) from exc
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".capacity-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if current is not None:
+            temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+        require_revision(text_revision(current), read_document_bytes(target))
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+    result = {"applied": True, "revision": text_revision(content), "vaultHash": None}
+    try:
+        result["vaultHash"] = steward.snapshot_md(target, after_reason, content=content)
+    except Exception:
+        result["warning"] = "文件已写入，当前版本备份失败。请检查 Capacity 历史仓。"
+    return result
+
+
 def action_read(payload: dict) -> dict:
     target = require_md_path(payload.get("filePath"))
     if not target.exists() or not target.is_file():
         raise ApiError(f"找不到文件：{target}", 404)
     raw = target.read_bytes()
-    truncated = len(raw) > MAX_PREVIEW_BYTES
-    content = raw[:MAX_PREVIEW_BYTES].decode("utf-8", errors="replace")
+    content = document_text(raw, strict=True)
     return {
         "path": str(target),
         "name": target.name,
         "bytes": len(raw),
         "lines": len(content.splitlines()),
         "estTokens": est_tokens(len(raw)),
-        "truncated": truncated,
+        "truncated": False,
+        "revision": text_revision(raw),
         "content": content,
     }
 
@@ -630,8 +733,11 @@ def action_save(payload: dict) -> dict:
         raise ApiError(f"目标文件夹不存在：{target.parent}", 404)
 
     apply_flag = bool(payload.get("apply"))
-    cur_text = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-    new_bytes = len(content.encode("utf-8"))
+    current = read_document_bytes(target)
+    require_revision(payload.get("revision"), current)
+    cur_text = document_text(current, strict=True)
+    encoded = encode_document(content, current)
+    new_bytes = len(encoded)
     new_lines = len(content.splitlines())
     identical = cur_text == content
 
@@ -664,20 +770,16 @@ def action_save(payload: dict) -> dict:
             "rawDiff": raw_diff,
         }
 
-    if target.exists():
-        steward.snapshot_md(target, f"pre-panel-edit: {target}")
-    target.write_text(content, encoding="utf-8")
+    if identical:
+        return {"applied": False, "path": str(target), "revision": text_revision(current)}
     reason = str(payload.get("reason") or f"post-panel-edit: {target.name}").strip()
-    v_hash = steward.snapshot_md(target, reason)
-    l_hash = steward.commit_in_local_repo([target], f"panel-edit: {target.name}")
+    result = replace_document(target, current, encoded, f"pre-panel-edit: {target}", reason)
     return {
-        "applied": True,
+        **result,
         "path": str(target),
         "bytes": new_bytes,
         "linesCount": new_lines,
         "estTokens": est_tokens(new_bytes),
-        "vaultHash": v_hash,
-        "localHash": l_hash,
     }
 
 
@@ -932,7 +1034,6 @@ def action_scaffold(payload: dict) -> dict:
     selected_set = set(selected) if isinstance(selected, list) else None
     created = []
     skipped = []
-    created_paths = []
     for f in rendered["files"]:
         rel = f["relPath"]
         if selected_set is not None and rel not in selected_set:
@@ -945,10 +1046,6 @@ def action_scaffold(payload: dict) -> dict:
             fp.write_text(f["content"], encoding="utf-8")
             steward.snapshot_md(fp, f"scaffold({template_id}): {fp}")
             created.append(str(fp))
-            created_paths.append(fp)
-
-    if created_paths:
-        steward.commit_in_local_repo(created_paths, f"chore: scaffold {template_id} in {target_dir.name}")
 
     return {
         "targetDir": str(target_dir.resolve()),
@@ -1099,9 +1196,11 @@ def action_diff(payload: dict) -> dict:
     found = steward.locate_revision(target, commit)
     if not found:
         raise ApiError(f"找不到版本 `{commit}` 对应的 `{target.name}` 记录。", 404)
-    repo, _, target_text = found
-    cur_text = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-    identical = cur_text == target_text
+    repo, _, target_bytes = found
+    current = read_document_bytes(target)
+    cur_text = document_text(current)
+    target_text = document_text(target_bytes)
+    identical = current == target_bytes
     diff = difflib.unified_diff(
         cur_text.splitlines(keepends=True),
         target_text.splitlines(keepends=True),
@@ -1115,6 +1214,8 @@ def action_diff(payload: dict) -> dict:
         "commit": commit,
         "repo": repo.name,
         "identical": identical,
+        "revision": text_revision(current),
+        "formatOnly": not identical and cur_text == target_text,
         "addedCount": added,
         "removedCount": removed,
         "rawDiff": raw_diff,
@@ -1144,15 +1245,19 @@ def action_rollback(payload: dict) -> dict:
         picked = steward.pick_default_rollback_ref(target)
         if not picked:
             raise ApiError(f"没有找到与当前内容不同的上一历史版本：{target.name}", 404)
-        _, rel, chosen_ref, target_text = picked
+        _, _, chosen_ref, target_bytes = picked
     else:
         found = steward.locate_revision(target, commit)
         if not found:
             raise ApiError(f"找不到版本 `{commit}` 对应的 `{target.name}` 记录。", 404)
-        _, rel, target_text = found
+        _, _, target_bytes = found
         chosen_ref = commit
 
-    cur_text = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+    current = read_document_bytes(target)
+    if apply_flag:
+        require_revision(payload.get("revision"), current)
+    cur_text = document_text(current)
+    target_text = document_text(target_bytes)
     diff = difflib.unified_diff(
         cur_text.splitlines(keepends=True),
         target_text.splitlines(keepends=True),
@@ -1167,25 +1272,22 @@ def action_rollback(payload: dict) -> dict:
             "applied": False,
             "path": str(target),
             "commit": chosen_ref,
-            "identical": cur_text == target_text,
+            "identical": current == target_bytes,
+            "revision": text_revision(current),
             "addedCount": added,
             "removedCount": removed,
             "lines": diff_rows,
             "rawDiff": raw_diff,
         }
 
-    if target.exists():
-        steward.snapshot_md(target, f"pre-rollback: {target} (before -> {chosen_ref})")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(target_text, encoding="utf-8")
-    v_hash = steward.snapshot_md(target, f"rollback: {target} -> {chosen_ref}")
-    l_hash = steward.commit_in_local_repo([target], f"rollback: {rel} -> {chosen_ref}")
+    result = replace_document(target, current, target_bytes,
+                              f"pre-rollback: {target} (before -> {chosen_ref})",
+                              f"rollback: {target} -> {chosen_ref}")
     return {
-        "applied": True,
+        **result,
         "path": str(target),
         "commit": chosen_ref,
-        "vaultHash": v_hash,
-        "localHash": l_hash,
     }
 
 
@@ -1207,7 +1309,6 @@ def action_new_hw(payload: dict) -> dict:
     templates = steward.hw_templates(hw_name, title, ctype, mode=mode)
     created = []
     skipped = []
-    created_paths = []
     for rel_name, content in templates.items():
         fpath = hw_dir / rel_name
         fpath.parent.mkdir(parents=True, exist_ok=True)
@@ -1217,10 +1318,6 @@ def action_new_hw(payload: dict) -> dict:
             fpath.write_text(content, encoding="utf-8")
             steward.snapshot_md(fpath, f"new-hw: {fpath}")
             created.append(str(fpath.resolve()))
-            created_paths.append(fpath)
-
-    if created_paths:
-        steward.commit_in_local_repo(created_paths, f"chore: new homework {course_dir.name}/{hw_name}")
 
     return {
         "hwDir": str(hw_dir.resolve()),
@@ -1248,7 +1345,6 @@ def action_new_course(payload: dict) -> dict:
     else:
         gemini.write_text(steward.course_template(course_name, ctype), encoding="utf-8")
         steward.snapshot_md(gemini, f"new-course: {gemini}")
-        steward.commit_in_local_repo([gemini], f"chore: new course {course_name}")
         created.append(str(gemini.resolve()))
 
     return {
@@ -1327,6 +1423,7 @@ def action_reveal(payload: dict) -> dict:
 ACTIONS = {
     "presets": action_presets,
     "pin-workspace": action_pin_workspace,
+    "remember-workspace": action_remember_workspace,
     "overview": action_overview,
     "doctor": action_doctor,
     "files": action_files,

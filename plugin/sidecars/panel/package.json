@@ -1,0 +1,7 @@
+{
+  "name": "capacity-panel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Visual sidecar control panel for Antigravity Capacity plugin."
+}

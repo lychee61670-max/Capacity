@@ -1,0 +1,13 @@
+{
+  "name": "capacity",
+  "displayName": "Capacity",
+  "version": "1.0.0",
+  "description": "IBM Carbon 风格的 Antigravity Markdown 控制面插件：中文直观清单与真实文件名编辑双轨映射、6 类通用项目模板、Git 红绿差异回撤与跨模型上下文打包。",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/lychee61670-max/Capacity",
+  "suggestedPrompts": [
+    "打开 Capacity 控制面板，或检查当前工作区的 GEMINI.md 与规则健康状态",
+    "用 Capacity 为当前项目套用一套通用规则与规格模板（不覆盖已有文件）",
+    "查看 GEMINI.md 或 SPEC.md 的修改历史并对比红绿差异"
+  ]
+}

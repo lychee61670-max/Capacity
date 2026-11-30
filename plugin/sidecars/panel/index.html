@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-scheme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Capacity</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=10" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header id="top-bar" class="top-bar"></header>
+    <main id="main-content" class="main-content"></main>
+    <footer id="bottom-dock" class="bottom-dock">
+      <button id="btn-dock-new" class="cds-btn cds-btn-primary dock-btn" type="button">
+        <span>新建</span>
+        <span class="btn-icon" aria-hidden="true">+</span>
+      </button>
+      <button id="btn-dock-rollback" class="cds-btn cds-btn-secondary dock-btn" type="button">
+        <span>版本回撤</span>
+        <span class="btn-icon" aria-hidden="true">↺</span>
+      </button>
+    </footer>
+  </div>
+
+  <!-- Confirm Diff / Rollback / Save / Sync / Discard Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h2 id="confirm-title" class="modal-title">确认操作</h2>
+          <p id="confirm-sub" class="modal-sub"></p>
+        </div>
+        <button id="btn-close-confirm" class="cds-icon-btn modal-close-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="confirm-body" class="confirm-body"></div>
+      <div class="modal-foot">
+        <button id="btn-cancel-confirm" class="cds-btn cds-btn-secondary modal-action-btn" type="button">取消</button>
+        <button id="btn-ok-confirm" class="cds-btn cds-btn-danger modal-action-btn" type="button">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Context Export Modal -->
+  <div id="baton-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-head-text">
+          <h2 id="baton-title" class="modal-title">导出项目规则</h2>
+          <p id="baton-meta" class="modal-sub"></p>
+        </div>
+        <button id="btn-close-baton" class="cds-icon-btn modal-close-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <pre id="baton-body" class="modal-pre"></pre>
+      <div class="modal-foot">
+        <button id="btn-close-baton-foot" class="cds-btn cds-btn-secondary modal-action-btn" type="button">关闭</button>
+        <button id="btn-copy-baton-modal" class="cds-btn cds-btn-primary modal-action-btn" type="button">再次复制</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js?v=10"></script>
+</body>
+</html>
